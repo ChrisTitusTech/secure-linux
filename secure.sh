@@ -561,6 +561,13 @@ configure_firewalld() {
     fi
 
     FIREWALLD_TARGET_ZONE="$target_zone"
+    if [[ -z "$FIREWALLD_TARGET_ZONE" ]]; then
+        if [[ "$mode" == "online" ]]; then
+            FIREWALLD_TARGET_ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || true)"
+        elif command -v firewall-offline-cmd >/dev/null 2>&1; then
+            FIREWALLD_TARGET_ZONE="$(firewall-offline-cmd --get-default-zone 2>/dev/null || true)"
+        fi
+    fi
 
     local zone_args=()
     if [[ -n "$target_zone" ]]; then
