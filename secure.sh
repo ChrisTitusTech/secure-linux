@@ -61,9 +61,9 @@ Cross-distribution Linux baseline security hardening script.
 
 Options:
   -n, --dry-run               Show actions that would be taken without making changes
-      --ssh-port PORT         SSH port to allow and rate-limit (default: auto-detect, fallback 22)
+      --ssh-port PORT         SSH port to allow (rate-limited on UFW); repeatable (default: auto-detect, fallback 22)
       --allow-http            Allow inbound HTTP (80/tcp) and HTTPS (443/tcp)
-      --allow-port PORT[/PRO] Allow an additional port (e.g., 8080/tcp or 51820/udp); repeatable
+      --allow-port PORT[/PRO] Allow an additional port (e.g., 8080/tcp or 51820/udp; bare port defaults to tcp); repeatable
       --firewall BACKEND      Firewall backend: auto, ufw, or firewalld (default: auto)
       --skip-packages         Skip installing missing packages
       --skip-firewall         Skip firewall configuration
@@ -98,7 +98,7 @@ backup_file() {
 
 validate_port_number() {
     local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 ))
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
 }
 
 validate_port_spec() {
@@ -287,12 +287,22 @@ detect_ssh_port() {
     log_info "Using SSH port(s): ${SSH_PORTS[*]} (${source_label})"
 }
 
+is_firewalld_active() {
+    command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1
+}
+
+is_ufw_active() {
+    command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'
+}
+
 detect_firewall_backend() {
     if [[ "$FIREWALL_PREF" != "auto" ]]; then
         FIREWALL_BACKEND="$FIREWALL_PREF"
-    elif command -v firewall-cmd >/dev/null 2>&1 && {
-        ( [[ "$INIT_SYSTEM" == "systemd" ]] && systemctl is-active --quiet firewalld 2>/dev/null ) || is_rhel_or_suse_family
-    }; then
+    elif is_firewalld_active; then
+        FIREWALL_BACKEND="firewalld"
+    elif is_ufw_active; then
+        FIREWALL_BACKEND="ufw"
+    elif command -v firewall-cmd >/dev/null 2>&1 && is_rhel_or_suse_family; then
         FIREWALL_BACKEND="firewalld"
     elif command -v ufw >/dev/null 2>&1; then
         FIREWALL_BACKEND="ufw"
@@ -392,7 +402,9 @@ install_packages() {
             ;;
         dnf)
             if [[ "$DISTRO_ID" != "fedora" ]] && printf '%s\n' "${pkgs[@]}" | grep -qx 'fail2ban'; then
-                if ! dnf list available fail2ban >/dev/null 2>&1; then
+                if [[ "$DRY_RUN" == true ]]; then
+                    printf '[DRY-RUN] Check if fail2ban is available in dnf repos; install epel-release if needed\n'
+                elif ! dnf list available fail2ban >/dev/null 2>&1; then
                     log_info "Enabling EPEL repository for fail2ban on ${DISTRO_ID}..."
                     run_cmd dnf install -y epel-release || log_warn "Could not install epel-release; fail2ban installation may fail."
                 fi
@@ -401,7 +413,9 @@ install_packages() {
             ;;
         yum)
             if printf '%s\n' "${pkgs[@]}" | grep -qx 'fail2ban'; then
-                if ! yum list available fail2ban >/dev/null 2>&1; then
+                if [[ "$DRY_RUN" == true ]]; then
+                    printf '[DRY-RUN] Check if fail2ban is available in yum repos; install epel-release if needed\n'
+                elif ! yum list available fail2ban >/dev/null 2>&1; then
                     log_info "Enabling EPEL repository for fail2ban on ${DISTRO_ID}..."
                     run_cmd yum install -y epel-release || log_warn "Could not install epel-release; fail2ban installation may fail."
                 fi
@@ -442,10 +456,15 @@ configure_ufw() {
         run_cmd ufw allow 443/tcp comment 'HTTPS'
     fi
 
-    local port_spec
+    local port_spec normalized
     if [[ ${#EXTRA_PORTS[@]} -gt 0 ]]; then
         for port_spec in "${EXTRA_PORTS[@]}"; do
-            run_cmd ufw allow "$port_spec"
+            if [[ "$port_spec" == */* ]]; then
+                normalized="$port_spec"
+            else
+                normalized="${port_spec}/tcp"
+            fi
+            run_cmd ufw allow "$normalized"
         done
     fi
 
@@ -662,8 +681,8 @@ configure_fail2ban() {
     fi
 
     if ! command -v fail2ban-server >/dev/null 2>&1 && [[ "$DRY_RUN" == false ]]; then
-        log_warn "fail2ban is not installed; skipping Fail2ban configuration."
-        return 0
+        log_error "fail2ban is not installed; install it or pass --skip-fail2ban."
+        return 1
     fi
 
     local f2b_backend="auto"
