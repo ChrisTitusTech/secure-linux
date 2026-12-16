@@ -15,7 +15,7 @@ readonly TIMESTAMP
 
 # --- Default configuration ---
 DRY_RUN=false
-SSH_PORT=""
+SSH_PORTS=()
 ALLOW_HTTP=false
 EXTRA_PORTS=()
 FIREWALL_PREF="auto"
@@ -122,7 +122,7 @@ parse_args() {
                     log_error "Invalid --ssh-port value: '${2:-}'"
                     exit 1
                 fi
-                SSH_PORT="$2"
+                SSH_PORTS+=("$2")
                 shift 2
                 ;;
             --allow-http)
@@ -229,22 +229,32 @@ is_rhel_or_suse_family() {
     return 1
 }
 
+add_unique_ssh_port() {
+    local candidate="$1"
+    validate_port_number "$candidate" || return 0
+    local existing
+    if [[ ${#SSH_PORTS[@]} -gt 0 ]]; then
+        for existing in "${SSH_PORTS[@]}"; do
+            [[ "$existing" == "$candidate" ]] && return 0
+        done
+    fi
+    SSH_PORTS+=("$candidate")
+}
+
 detect_ssh_port() {
-    if [[ -n "$SSH_PORT" ]]; then
-        log_info "Using specified SSH port: ${SSH_PORT}"
+    if [[ ${#SSH_PORTS[@]} -gt 0 ]]; then
+        log_info "Using specified SSH port(s): ${SSH_PORTS[*]}"
         return 0
     fi
 
-    local detected=""
+    local port_candidate
     if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-        local sshd_port
-        sshd_port="$(sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }' || true)"
-        if [[ -n "$sshd_port" ]] && validate_port_number "$sshd_port"; then
-            detected="$sshd_port"
-        fi
+        while IFS= read -r port_candidate; do
+            add_unique_ssh_port "$port_candidate"
+        done < <(sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' || true)
     fi
 
-    if [[ -z "$detected" ]]; then
+    if [[ ${#SSH_PORTS[@]} -eq 0 ]]; then
         local files=()
         if [[ -d /etc/ssh/sshd_config.d ]]; then
             while IFS= read -r -d '' f; do
@@ -255,28 +265,26 @@ detect_ssh_port() {
             files+=("/etc/ssh/sshd_config")
         fi
 
-        local f port_candidate
+        local f
         if [[ ${#files[@]} -gt 0 ]]; then
             for f in "${files[@]}"; do
                 [[ -r "$f" ]] || continue
-                port_candidate="$(awk '
+                while IFS= read -r port_candidate; do
+                    add_unique_ssh_port "$port_candidate"
+                done < <(awk '
                     /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-                    tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }
-                ' "$f" 2>/dev/null || true)"
-                if [[ -n "$port_candidate" ]] && validate_port_number "$port_candidate"; then
-                    detected="$port_candidate"
-                    break
-                fi
+                    tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }
+                ' "$f" 2>/dev/null || true)
             done
         fi
     fi
 
-    local source_label="default"
-    if [[ -n "$detected" ]]; then
-        source_label="auto-detected"
+    local source_label="auto-detected"
+    if [[ ${#SSH_PORTS[@]} -eq 0 ]]; then
+        SSH_PORTS=("22")
+        source_label="default"
     fi
-    SSH_PORT="${detected:-22}"
-    log_info "Using SSH port: ${SSH_PORT} (${source_label})"
+    log_info "Using SSH port(s): ${SSH_PORTS[*]} (${source_label})"
 }
 
 detect_firewall_backend() {
@@ -423,8 +431,11 @@ configure_ufw() {
     fi
 
     log_info "Configuring UFW firewall rules..."
-    # Add SSH rule before tightening incoming policy so an active UFW never locks out SSH
-    run_cmd ufw limit "${SSH_PORT}/tcp" comment 'SSH rate-limited'
+    # Add SSH rule(s) before tightening incoming policy so an active UFW never locks out SSH
+    local ssh_p
+    for ssh_p in "${SSH_PORTS[@]}"; do
+        run_cmd ufw limit "${ssh_p}/tcp" comment 'SSH rate-limited'
+    done
 
     if [[ "$ALLOW_HTTP" == true ]]; then
         run_cmd ufw allow 80/tcp comment 'HTTP'
@@ -442,6 +453,9 @@ configure_ufw() {
     run_cmd ufw default allow outgoing
     run_cmd ufw --force enable
     enable_and_start_service ufw || true
+    if command -v docker >/dev/null 2>&1; then
+        log_warn "Docker is detected: Docker manages iptables/nftables directly and may expose published container ports despite UFW rules. Bind containers to 127.0.0.1 or configure Docker firewall rules explicitly."
+    fi
     log_ok "UFW configured and enabled."
 }
 
@@ -477,10 +491,33 @@ configure_firewalld() {
         fi
     fi
 
-    if [[ "$SSH_PORT" == "22" ]]; then
-        apply_firewalld_rule "$mode" --add-service=ssh
+    local zones=()
+    if [[ "$mode" == "online" ]]; then
+        local z
+        while IFS= read -r z; do
+            [[ -n "$z" ]] && zones+=("$z")
+        done < <(firewall-cmd --get-active-zones 2>/dev/null | awk '!/^[[:space:]]/ && NF > 0 { print $1 }' || true)
+    fi
+
+    local ssh_p zone
+    if [[ ${#zones[@]} -gt 0 ]]; then
+        for zone in "${zones[@]}"; do
+            for ssh_p in "${SSH_PORTS[@]}"; do
+                if [[ "$ssh_p" == "22" ]]; then
+                    apply_firewalld_rule "$mode" --zone="$zone" --add-service=ssh
+                else
+                    apply_firewalld_rule "$mode" --zone="$zone" --add-port="${ssh_p}/tcp"
+                fi
+            done
+        done
     else
-        apply_firewalld_rule "$mode" --add-port="${SSH_PORT}/tcp"
+        for ssh_p in "${SSH_PORTS[@]}"; do
+            if [[ "$ssh_p" == "22" ]]; then
+                apply_firewalld_rule "$mode" --add-service=ssh
+            else
+                apply_firewalld_rule "$mode" --add-port="${ssh_p}/tcp"
+            fi
+        done
     fi
 
     if [[ "$ALLOW_HTTP" == true ]]; then
@@ -538,13 +575,24 @@ configure_sysctl() {
     log_info "Writing kernel hardening parameters to ${SYSCTL_CONF}..."
     backup_file "$SYSCTL_CONF"
 
+    # Use loose reverse-path filtering (2) on multi-homed hosts with multiple default routes
+    local rp_filter_mode=1
+    if command -v ip >/dev/null 2>&1; then
+        local default_routes
+        default_routes="$(ip route show default 2>/dev/null | wc -l | tr -d '[:space:]')"
+        if [[ "$default_routes" =~ ^[0-9]+$ ]] && (( default_routes > 1 )); then
+            rp_filter_mode=2
+            log_info "Multiple default routes detected (${default_routes}); using loose rp_filter = 2 to avoid breaking asymmetric routing."
+        fi
+    fi
+
     local sysctl_content
     sysctl_content="# Managed by secure-linux (${TIMESTAMP})
 # Cross-distribution baseline kernel & network hardening
 
 # --- Network: IP spoofing & SYN flood protection ---
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.rp_filter = ${rp_filter_mode}
+net.ipv4.conf.default.rp_filter = ${rp_filter_mode}
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_rfc1337 = 1
 
@@ -632,12 +680,14 @@ configure_fail2ban() {
         fi
     fi
 
+    local ssh_ports_csv
+    ssh_ports_csv="$(IFS=,; printf '%s' "${SSH_PORTS[*]}")"
+
     local f2b_content
     f2b_content="# Managed by secure-linux (${TIMESTAMP})
 [sshd]
 enabled = true
-port = ${SSH_PORT}
-ignoreip = 127.0.0.1/8 ::1
+port = ${ssh_ports_csv}
 bantime = 3600
 findtime = 600
 maxretry = 5
@@ -679,7 +729,7 @@ ${banaction_line}"
     fi
 
     enable_and_restart_service fail2ban
-    log_ok "Fail2ban configured and started (backend=${f2b_backend}, sshd port=${SSH_PORT})."
+    log_ok "Fail2ban configured and started (backend=${f2b_backend}, sshd port=${ssh_ports_csv})."
 }
 
 audit_listening_ports() {
@@ -707,7 +757,7 @@ print_summary() {
     fi
     log_info "Summary:"
     log_info "  OS / Init       : ${DISTRO_NAME} / ${INIT_SYSTEM}"
-    log_info "  Firewall        : $([[ "$SKIP_FIREWALL" == true ]] && echo "skipped" || echo "${FIREWALL_BACKEND} (SSH port ${SSH_PORT})")"
+    log_info "  Firewall        : $([[ "$SKIP_FIREWALL" == true ]] && echo "skipped" || echo "${FIREWALL_BACKEND} (SSH port(s): ${SSH_PORTS[*]})")"
     log_info "  Sysctl drop-in  : $([[ "$SKIP_SYSCTL" == true ]] && echo "skipped" || echo "${SYSCTL_CONF}")"
     log_info "  Fail2ban drop-in: $([[ "$SKIP_FAIL2BAN" == true ]] && echo "skipped" || echo "${FAIL2BAN_DROPIN}")"
 }
