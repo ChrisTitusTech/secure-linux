@@ -33,6 +33,7 @@ DISTRO_NAME="Linux"
 PKG_MANAGER="unknown"
 INIT_SYSTEM="unknown"
 FIREWALL_BACKEND="unknown"
+FIREWALLD_TARGET_ZONE=""
 
 # --- Color / logging helpers ---
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -559,6 +560,8 @@ configure_firewalld() {
         fi
     fi
 
+    FIREWALLD_TARGET_ZONE="$target_zone"
+
     local zone_args=()
     if [[ -n "$target_zone" ]]; then
         zone_args=(--zone="$target_zone")
@@ -719,7 +722,11 @@ configure_fail2ban() {
         if [[ "$FIREWALL_BACKEND" == "ufw" && -f /etc/fail2ban/action.d/ufw.conf ]]; then
             banaction_line="banaction = ufw"
         elif [[ "$FIREWALL_BACKEND" == "firewalld" && -f /etc/fail2ban/action.d/firewallcmd-rich-rules.conf ]]; then
-            banaction_line="banaction = firewallcmd-rich-rules"
+            if [[ -n "$FIREWALLD_TARGET_ZONE" ]]; then
+                banaction_line="banaction = firewallcmd-rich-rules[zone=${FIREWALLD_TARGET_ZONE}]"
+            else
+                banaction_line="banaction = firewallcmd-rich-rules"
+            fi
         fi
     fi
 
