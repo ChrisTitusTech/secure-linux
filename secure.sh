@@ -822,7 +822,18 @@ ${banaction_line}"
         fi
     fi
 
-    enable_and_restart_service fail2ban
+    if ! enable_and_restart_service fail2ban; then
+        log_error "Failed to restart fail2ban; rolling back ${FAIL2BAN_DROPIN}."
+        if [[ "$had_existing" == true && -f "$f2b_backup" ]]; then
+            mv -f "$f2b_backup" "$FAIL2BAN_DROPIN"
+        else
+            rm -f "$FAIL2BAN_DROPIN"
+        fi
+        if ! enable_and_restart_service fail2ban; then
+            log_error "Fail2ban recovery restart also failed; inspect fail2ban service logs."
+        fi
+        return 1
+    fi
     log_ok "Fail2ban configured and started (backend=${f2b_backend}, sshd port=${ssh_ports_csv})."
 }
 
