@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-validate:
+    name: Lint & Validate Script
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Unix LF line endings
+        run: |
+          if grep -Il $'\r' secure.sh jail.local; then
+            echo "::error::CRLF line endings detected. Please convert to LF."
+            exit 1
+          fi
+
+      - name: Bash syntax check
+        run: bash -n secure.sh
+
+      - name: Run ShellCheck
+        run: shellcheck -S warning secure.sh
+
+      - name: Validate CLI help and dry-run mode
+        run: |
+          bash secure.sh --help
+          sudo bash secure.sh --dry-run --allow-http --skip-packages

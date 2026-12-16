@@ -1,35 +1,667 @@
-#!/bin/bash
-#-----------------------
-#--Required Packages-
-#-ufw
-#-fail2ban
+#!/usr/bin/env bash
+# secure.sh - Cross-distribution Linux baseline hardening script
+# Supports Debian/Ubuntu, RHEL/Fedora/Rocky/Alma/CentOS, Arch, openSUSE, and Alpine.
 
-# --- Setup UFW rules
-sudo ufw limit 22/tcp  
-sudo ufw allow 80/tcp  
-sudo ufw allow 443/tcp  
-sudo ufw default deny incoming  
-sudo ufw default allow outgoing
-sudo ufw enable
+set -euo pipefail
+IFS=$'\n\t'
+umask 022
 
-# --- Harden /etc/sysctl.conf
-#sudo sysctl kernel.modules_disabled=1 # DANGEROUS
-sudo sysctl -a
-sudo sysctl -A
-sudo sysctl mib
-sudo sysctl net.ipv4.conf.all.rp_filter
-sudo sysctl -a --pattern 'net.ipv4.conf.(eth|wlan)0.arp'
+SCRIPT_NAME="$(basename "$0")"
+readonly SCRIPT_NAME
+readonly SYSCTL_CONF="/etc/sysctl.d/99-secure-linux.conf"
+readonly FAIL2BAN_DROPIN="/etc/fail2ban/jail.d/99-secure-linux.local"
+TIMESTAMP="$(date +%Y%m%d%H%M%S)"
+readonly TIMESTAMP
 
-# --- PREVENT IP SPOOFS
-cat <<EOF > /etc/host.conf
-order bind,hosts
-multi on
+# --- Default configuration ---
+DRY_RUN=false
+SSH_PORT=""
+ALLOW_HTTP=false
+EXTRA_PORTS=()
+FIREWALL_PREF="auto"
+SKIP_PACKAGES=false
+SKIP_FIREWALL=false
+SKIP_SYSCTL=false
+SKIP_FAIL2BAN=false
+SKIP_AUDIT=false
+
+# --- Detected runtime state ---
+DISTRO_ID="unknown"
+DISTRO_ID_LIKE=""
+DISTRO_NAME="Linux"
+PKG_MANAGER="unknown"
+INIT_SYSTEM="unknown"
+FIREWALL_BACKEND="unknown"
+
+# --- Color / logging helpers ---
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    readonly C_BLUE='\033[0;34m'
+    readonly C_GREEN='\033[0;32m'
+    readonly C_YELLOW='\033[1;33m'
+    readonly C_RED='\033[0;31m'
+    readonly C_RESET='\033[0m'
+else
+    readonly C_BLUE=''
+    readonly C_GREEN=''
+    readonly C_YELLOW=''
+    readonly C_RED=''
+    readonly C_RESET=''
+fi
+
+log_info()  { printf '%b[INFO]%b  %s\n' "$C_BLUE"   "$C_RESET" "$*"; }
+log_ok()    { printf '%b[OK]%b    %s\n' "$C_GREEN"  "$C_RESET" "$*"; }
+log_warn()  { printf '%b[WARN]%b  %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+log_error() { printf '%b[ERROR]%b %s\n' "$C_RED"    "$C_RESET" "$*" >&2; }
+
+usage() {
+    cat <<EOF
+Usage: sudo ${SCRIPT_NAME} [OPTIONS]
+
+Cross-distribution Linux baseline security hardening script.
+
+Options:
+  -n, --dry-run               Show actions that would be taken without making changes
+      --ssh-port PORT         SSH port to allow and rate-limit (default: auto-detect, fallback 22)
+      --allow-http            Allow inbound HTTP (80/tcp) and HTTPS (443/tcp)
+      --allow-port PORT[/PRO] Allow an additional port (e.g., 8080/tcp or 51820/udp); repeatable
+      --firewall BACKEND      Firewall backend: auto, ufw, or firewalld (default: auto)
+      --skip-packages         Skip installing missing packages
+      --skip-firewall         Skip firewall configuration
+      --skip-sysctl           Skip kernel sysctl hardening
+      --skip-fail2ban         Skip Fail2ban configuration
+      --skip-audit            Skip listening ports audit at the end
+  -h, --help                  Show this help message and exit
+
+Examples:
+  sudo ./${SCRIPT_NAME} --dry-run
+  sudo ./${SCRIPT_NAME} --allow-http
+  sudo ./${SCRIPT_NAME} --ssh-port 2222 --allow-port 443/tcp --allow-port 51820/udp
 EOF
+}
 
-# --- Enable fail2ban
-sudo cp jail.local /etc/fail2ban/
-sudo systemctl enable fail2ban
-sudo systemctl start fail2ban
+run_cmd() {
+    if [[ "$DRY_RUN" == true ]]; then
+        printf '[DRY-RUN] %s\n' "$*"
+        return 0
+    fi
+    "$@"
+}
 
-echo "listening ports"
-sudo netstat -tunlp
+backup_file() {
+    local target="$1"
+    if [[ -f "$target" ]]; then
+        local backup="${target}.bak.${TIMESTAMP}"
+        log_info "Backing up ${target} -> ${backup}"
+        run_cmd cp -a "$target" "$backup"
+    fi
+}
+
+validate_port_number() {
+    local port="$1"
+    [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 ))
+}
+
+validate_port_spec() {
+    local spec="$1"
+    if [[ "$spec" =~ ^([0-9]+)(/(tcp|udp))?$ ]]; then
+        validate_port_number "${BASH_REMATCH[1]}"
+        return $?
+    fi
+    return 1
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -n|--dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            --ssh-port)
+                if [[ $# -lt 2 ]] || ! validate_port_number "$2"; then
+                    log_error "Invalid --ssh-port value: '${2:-}'"
+                    exit 1
+                fi
+                SSH_PORT="$2"
+                shift 2
+                ;;
+            --allow-http)
+                ALLOW_HTTP=true
+                shift
+                ;;
+            --allow-port)
+                if [[ $# -lt 2 ]] || ! validate_port_spec "$2"; then
+                    log_error "Invalid --allow-port value: '${2:-}' (expected PORT or PORT/tcp|udp)"
+                    exit 1
+                fi
+                EXTRA_PORTS+=("$2")
+                shift 2
+                ;;
+            --firewall)
+                if [[ $# -lt 2 ]]; then
+                    log_error "Missing value for --firewall"
+                    exit 1
+                fi
+                case "$2" in
+                    auto|ufw|firewalld) FIREWALL_PREF="$2" ;;
+                    *)
+                        log_error "Unsupported --firewall backend: '$2' (expected: auto, ufw, firewalld)"
+                        exit 1
+                        ;;
+                esac
+                shift 2
+                ;;
+            --skip-packages) SKIP_PACKAGES=true; shift ;;
+            --skip-firewall) SKIP_FIREWALL=true; shift ;;
+            --skip-sysctl)   SKIP_SYSCTL=true;   shift ;;
+            --skip-fail2ban) SKIP_FAIL2BAN=true; shift ;;
+            --skip-audit)    SKIP_AUDIT=true;    shift ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                log_error "Unknown option: $1"
+                usage >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+check_privileges() {
+    if [[ "$(uname -s)" != "Linux" ]]; then
+        log_error "This script is intended for Linux systems only (detected: $(uname -s))."
+        exit 1
+    fi
+
+    if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            log_warn "Running in --dry-run mode without root privileges; some detection checks may be limited."
+        else
+            log_error "This script must be run as root (e.g., sudo ./${SCRIPT_NAME})."
+            exit 1
+        fi
+    fi
+}
+
+detect_system() {
+    if [[ -r /etc/os-release ]]; then
+        DISTRO_ID="$(awk -F= '$1=="ID" {gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release)"
+        DISTRO_ID_LIKE="$(awk -F= '$1=="ID_LIKE" {gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release)"
+        DISTRO_NAME="$(awk -F= '$1=="PRETTY_NAME" {gsub(/"/, "", $2); print $2; exit}' /etc/os-release)"
+    fi
+    DISTRO_ID="${DISTRO_ID:-unknown}"
+    DISTRO_NAME="${DISTRO_NAME:-Linux}"
+
+    if command -v apt-get >/dev/null 2>&1; then
+        PKG_MANAGER="apt"
+    elif command -v dnf >/dev/null 2>&1; then
+        PKG_MANAGER="dnf"
+    elif command -v yum >/dev/null 2>&1; then
+        PKG_MANAGER="yum"
+    elif command -v pacman >/dev/null 2>&1; then
+        PKG_MANAGER="pacman"
+    elif command -v zypper >/dev/null 2>&1; then
+        PKG_MANAGER="zypper"
+    elif command -v apk >/dev/null 2>&1; then
+        PKG_MANAGER="apk"
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        INIT_SYSTEM="systemd"
+    elif command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+        INIT_SYSTEM="openrc"
+    elif command -v service >/dev/null 2>&1; then
+        INIT_SYSTEM="sysvinit"
+    fi
+
+    log_info "Detected OS: ${DISTRO_NAME} (id=${DISTRO_ID}, pkg=${PKG_MANAGER}, init=${INIT_SYSTEM})"
+}
+
+is_rhel_or_suse_family() {
+    case "$DISTRO_ID" in
+        rhel|centos|fedora|rocky|almalinux|ol|opensuse*|sles) return 0 ;;
+    esac
+    case " ${DISTRO_ID_LIKE} " in
+        *" rhel "*|*" fedora "*|*" centos "*|*" suse "*|*" opensuse "*) return 0 ;;
+    esac
+    return 1
+}
+
+detect_ssh_port() {
+    if [[ -n "$SSH_PORT" ]]; then
+        log_info "Using specified SSH port: ${SSH_PORT}"
+        return 0
+    fi
+
+    local detected=""
+    local files=()
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+        while IFS= read -r -d '' f; do
+            files+=("$f")
+        done < <(find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' -print0 2>/dev/null | sort -z)
+    fi
+    if [[ -r /etc/ssh/sshd_config ]]; then
+        files+=("/etc/ssh/sshd_config")
+    fi
+
+    local f port_candidate
+    if [[ ${#files[@]} -gt 0 ]]; then
+        for f in "${files[@]}"; do
+            [[ -r "$f" ]] || continue
+            port_candidate="$(awk '
+                /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+                tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }
+            ' "$f" 2>/dev/null || true)"
+            if [[ -n "$port_candidate" ]] && validate_port_number "$port_candidate"; then
+                detected="$port_candidate"
+                break
+            fi
+        done
+    fi
+
+    local source_label="default"
+    if [[ -n "$detected" ]]; then
+        source_label="auto-detected"
+    fi
+    SSH_PORT="${detected:-22}"
+    log_info "Using SSH port: ${SSH_PORT} (${source_label})"
+}
+
+detect_firewall_backend() {
+    if [[ "$FIREWALL_PREF" != "auto" ]]; then
+        FIREWALL_BACKEND="$FIREWALL_PREF"
+    elif command -v firewall-cmd >/dev/null 2>&1 && {
+        ( [[ "$INIT_SYSTEM" == "systemd" ]] && systemctl is-active --quiet firewalld 2>/dev/null ) || is_rhel_or_suse_family
+    }; then
+        FIREWALL_BACKEND="firewalld"
+    elif command -v ufw >/dev/null 2>&1; then
+        FIREWALL_BACKEND="ufw"
+    elif is_rhel_or_suse_family; then
+        FIREWALL_BACKEND="firewalld"
+    else
+        FIREWALL_BACKEND="ufw"
+    fi
+    log_info "Selected firewall backend: ${FIREWALL_BACKEND}"
+}
+
+enable_and_restart_service() {
+    local svc="$1"
+    case "$INIT_SYSTEM" in
+        systemd)
+            run_cmd systemctl enable "$svc"
+            run_cmd systemctl restart "$svc"
+            ;;
+        openrc)
+            run_cmd rc-update add "$svc" default
+            run_cmd rc-service "$svc" restart
+            ;;
+        sysvinit)
+            if command -v update-rc.d >/dev/null 2>&1; then
+                run_cmd update-rc.d "$svc" defaults
+            elif command -v chkconfig >/dev/null 2>&1; then
+                run_cmd chkconfig "$svc" on
+            fi
+            run_cmd service "$svc" restart
+            ;;
+        *)
+            log_warn "Unsupported or undetected init system; please enable and start '${svc}' manually."
+            ;;
+    esac
+}
+
+enable_and_start_service() {
+    local svc="$1"
+    case "$INIT_SYSTEM" in
+        systemd)
+            run_cmd systemctl enable --now "$svc"
+            ;;
+        openrc)
+            run_cmd rc-update add "$svc" default
+            run_cmd rc-service "$svc" start
+            ;;
+        sysvinit)
+            if command -v update-rc.d >/dev/null 2>&1; then
+                run_cmd update-rc.d "$svc" defaults
+            elif command -v chkconfig >/dev/null 2>&1; then
+                run_cmd chkconfig "$svc" on
+            fi
+            run_cmd service "$svc" start
+            ;;
+        *)
+            log_warn "Unsupported or undetected init system; please enable and start '${svc}' manually."
+            ;;
+    esac
+}
+
+install_packages() {
+    if [[ "$SKIP_PACKAGES" == true ]]; then
+        log_info "Skipping package installation (--skip-packages)."
+        return 0
+    fi
+
+    local pkgs=()
+    if [[ "$SKIP_FIREWALL" == false ]]; then
+        if [[ "$FIREWALL_BACKEND" == "ufw" ]] && ! command -v ufw >/dev/null 2>&1; then
+            pkgs+=("ufw")
+        elif [[ "$FIREWALL_BACKEND" == "firewalld" ]] && ! command -v firewall-cmd >/dev/null 2>&1; then
+            pkgs+=("firewalld")
+        fi
+    fi
+
+    if [[ "$SKIP_FAIL2BAN" == false ]] && ! command -v fail2ban-server >/dev/null 2>&1; then
+        pkgs+=("fail2ban")
+    fi
+
+    if [[ ${#pkgs[@]} -eq 0 ]]; then
+        log_ok "All required packages are already installed."
+        return 0
+    fi
+
+    log_info "Installing missing packages (${pkgs[*]}) via ${PKG_MANAGER}..."
+    case "$PKG_MANAGER" in
+        apt)
+            run_cmd env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
+            ;;
+        dnf)
+            if [[ "$DISTRO_ID" != "fedora" ]] && printf '%s\n' "${pkgs[@]}" | grep -qx 'fail2ban'; then
+                if ! dnf list available fail2ban >/dev/null 2>&1; then
+                    log_info "Enabling EPEL repository for fail2ban on ${DISTRO_ID}..."
+                    run_cmd dnf install -y epel-release || log_warn "Could not install epel-release; fail2ban installation may fail."
+                fi
+            fi
+            run_cmd dnf install -y "${pkgs[@]}"
+            ;;
+        yum)
+            if printf '%s\n' "${pkgs[@]}" | grep -qx 'fail2ban'; then
+                if ! yum list available fail2ban >/dev/null 2>&1; then
+                    log_info "Enabling EPEL repository for fail2ban on ${DISTRO_ID}..."
+                    run_cmd yum install -y epel-release || log_warn "Could not install epel-release; fail2ban installation may fail."
+                fi
+            fi
+            run_cmd yum install -y "${pkgs[@]}"
+            ;;
+        pacman)
+            run_cmd pacman -Sy --noconfirm --needed "${pkgs[@]}"
+            ;;
+        zypper)
+            run_cmd zypper --non-interactive install --no-recommends "${pkgs[@]}"
+            ;;
+        apk)
+            run_cmd apk add --no-cache "${pkgs[@]}"
+            ;;
+        *)
+            log_warn "No supported package manager found. Please install manually: ${pkgs[*]}"
+            ;;
+    esac
+}
+
+configure_ufw() {
+    if ! command -v ufw >/dev/null 2>&1 && [[ "$DRY_RUN" == false ]]; then
+        log_warn "ufw is not installed; skipping UFW configuration."
+        return 0
+    fi
+
+    log_info "Configuring UFW firewall rules..."
+    run_cmd ufw default deny incoming
+    run_cmd ufw default allow outgoing
+    run_cmd ufw limit "${SSH_PORT}/tcp" comment 'SSH rate-limited'
+
+    if [[ "$ALLOW_HTTP" == true ]]; then
+        run_cmd ufw allow 80/tcp comment 'HTTP'
+        run_cmd ufw allow 443/tcp comment 'HTTPS'
+    fi
+
+    local port_spec
+    if [[ ${#EXTRA_PORTS[@]} -gt 0 ]]; then
+        for port_spec in "${EXTRA_PORTS[@]}"; do
+            run_cmd ufw allow "$port_spec"
+        done
+    fi
+
+    run_cmd ufw --force enable
+    enable_and_start_service ufw || true
+    log_ok "UFW configured and enabled."
+}
+
+configure_firewalld() {
+    if ! command -v firewall-cmd >/dev/null 2>&1 && [[ "$DRY_RUN" == false ]]; then
+        log_warn "firewall-cmd is not installed; skipping firewalld configuration."
+        return 0
+    fi
+
+    log_info "Configuring firewalld rules..."
+    enable_and_start_service firewalld || true
+
+    if [[ "$SSH_PORT" == "22" ]]; then
+        run_cmd firewall-cmd --permanent --add-service=ssh
+    else
+        run_cmd firewall-cmd --permanent --add-port="${SSH_PORT}/tcp"
+    fi
+
+    if [[ "$ALLOW_HTTP" == true ]]; then
+        run_cmd firewall-cmd --permanent --add-service=http
+        run_cmd firewall-cmd --permanent --add-service=https
+    fi
+
+    local port_spec normalized
+    if [[ ${#EXTRA_PORTS[@]} -gt 0 ]]; then
+        for port_spec in "${EXTRA_PORTS[@]}"; do
+            if [[ "$port_spec" == */* ]]; then
+                normalized="$port_spec"
+            else
+                normalized="${port_spec}/tcp"
+            fi
+            run_cmd firewall-cmd --permanent --add-port="$normalized"
+        done
+    fi
+
+    run_cmd firewall-cmd --reload
+    log_ok "firewalld configured and reloaded."
+}
+
+configure_firewall() {
+    if [[ "$SKIP_FIREWALL" == true ]]; then
+        log_info "Skipping firewall configuration (--skip-firewall)."
+        return 0
+    fi
+
+    case "$FIREWALL_BACKEND" in
+        ufw)       configure_ufw ;;
+        firewalld) configure_firewalld ;;
+        *)         log_warn "Unknown firewall backend '${FIREWALL_BACKEND}'; skipping." ;;
+    esac
+}
+
+configure_sysctl() {
+    if [[ "$SKIP_SYSCTL" == true ]]; then
+        log_info "Skipping kernel sysctl hardening (--skip-sysctl)."
+        return 0
+    fi
+
+    log_info "Writing kernel hardening parameters to ${SYSCTL_CONF}..."
+    backup_file "$SYSCTL_CONF"
+
+    local sysctl_content
+    sysctl_content="# Managed by secure-linux (${TIMESTAMP})
+# Cross-distribution baseline kernel & network hardening
+
+# --- Network: IP spoofing & SYN flood protection ---
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_rfc1337 = 1
+
+# --- Network: Disable ICMP redirects & source routing ---
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+
+# --- Network: ICMP hardening & martian packet logging ---
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
+
+# --- Kernel & filesystem hardening ---
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.randomize_va_space = 2
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.suid_dumpable = 0"
+
+    if [[ -d /proc/sys/net/ipv6 ]]; then
+        sysctl_content="${sysctl_content}
+
+# --- IPv6 hardening ---
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0"
+    fi
+
+    if [[ -e /proc/sys/kernel/yama/ptrace_scope ]]; then
+        sysctl_content="${sysctl_content}
+
+# --- Restrict ptrace to parent processes ---
+kernel.yama.ptrace_scope = 1"
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        printf '[DRY-RUN] Write %s:\n%s\n' "$SYSCTL_CONF" "$sysctl_content"
+        printf '[DRY-RUN] sysctl -p %s\n' "$SYSCTL_CONF"
+        return 0
+    fi
+
+    mkdir -p /etc/sysctl.d
+    printf '%s\n' "$sysctl_content" > "$SYSCTL_CONF"
+    chmod 0644 "$SYSCTL_CONF"
+
+    if sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1; then
+        log_ok "Kernel sysctl parameters applied from ${SYSCTL_CONF}."
+    else
+        log_warn "Some sysctl keys may not be supported by this kernel; retrying with -e (ignore unknown keys)."
+        sysctl -e -p "$SYSCTL_CONF" >/dev/null 2>&1 || log_warn "sysctl apply returned warnings; review with: sysctl -p ${SYSCTL_CONF}"
+    fi
+}
+
+configure_fail2ban() {
+    if [[ "$SKIP_FAIL2BAN" == true ]]; then
+        log_info "Skipping Fail2ban configuration (--skip-fail2ban)."
+        return 0
+    fi
+
+    if ! command -v fail2ban-server >/dev/null 2>&1 && [[ "$DRY_RUN" == false ]]; then
+        log_warn "fail2ban is not installed; skipping Fail2ban configuration."
+        return 0
+    fi
+
+    local f2b_backend="auto"
+    if [[ ! -f /var/log/auth.log && ! -f /var/log/secure && "$INIT_SYSTEM" == "systemd" ]]; then
+        f2b_backend="systemd"
+    fi
+
+    local banaction_line=""
+    if [[ "$FIREWALL_BACKEND" == "ufw" && -f /etc/fail2ban/action.d/ufw.conf ]]; then
+        banaction_line="banaction = ufw"
+    elif [[ "$FIREWALL_BACKEND" == "firewalld" && -f /etc/fail2ban/action.d/firewallcmd-rich-rules.conf ]]; then
+        banaction_line="banaction = firewallcmd-rich-rules"
+    fi
+
+    local f2b_content
+    f2b_content="# Managed by secure-linux (${TIMESTAMP})
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
+bantime = 3600
+findtime = 600
+maxretry = 5
+backend = ${f2b_backend}"
+
+    if [[ -n "$banaction_line" ]]; then
+        f2b_content="${f2b_content}
+${banaction_line}"
+    fi
+
+    f2b_content="${f2b_content}
+
+[sshd]
+enabled = true
+port = ${SSH_PORT}"
+
+    log_info "Writing Fail2ban drop-in config to ${FAIL2BAN_DROPIN}..."
+    backup_file "$FAIL2BAN_DROPIN"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        printf '[DRY-RUN] Write %s:\n%s\n' "$FAIL2BAN_DROPIN" "$f2b_content"
+        enable_and_restart_service fail2ban
+        return 0
+    fi
+
+    mkdir -p /etc/fail2ban/jail.d
+    printf '%s\n' "$f2b_content" > "$FAIL2BAN_DROPIN"
+    chmod 0644 "$FAIL2BAN_DROPIN"
+
+    if command -v fail2ban-client >/dev/null 2>&1; then
+        if ! fail2ban-client -t >/dev/null 2>&1; then
+            log_warn "fail2ban-client configuration test reported an issue; check with: fail2ban-client -t"
+        fi
+    fi
+
+    enable_and_restart_service fail2ban
+    log_ok "Fail2ban configured and started (backend=${f2b_backend}, sshd port=${SSH_PORT})."
+}
+
+audit_listening_ports() {
+    if [[ "$SKIP_AUDIT" == true ]]; then
+        log_info "Skipping listening ports audit (--skip-audit)."
+        return 0
+    fi
+
+    log_info "Listening network ports:"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tulnp || ss -tuln || true
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -tulnp || netstat -tuln || true
+    else
+        log_warn "Neither 'ss' nor 'netstat' is installed; unable to list listening ports."
+    fi
+}
+
+print_summary() {
+    printf '\n'
+    if [[ "$DRY_RUN" == true ]]; then
+        log_ok "Dry-run complete (no changes were made)."
+    else
+        log_ok "Baseline hardening complete."
+    fi
+    log_info "Summary:"
+    log_info "  OS / Init       : ${DISTRO_NAME} / ${INIT_SYSTEM}"
+    log_info "  Firewall        : $([[ "$SKIP_FIREWALL" == true ]] && echo "skipped" || echo "${FIREWALL_BACKEND} (SSH port ${SSH_PORT})")"
+    log_info "  Sysctl drop-in  : $([[ "$SKIP_SYSCTL" == true ]] && echo "skipped" || echo "${SYSCTL_CONF}")"
+    log_info "  Fail2ban drop-in: $([[ "$SKIP_FAIL2BAN" == true ]] && echo "skipped" || echo "${FAIL2BAN_DROPIN}")"
+}
+
+main() {
+    parse_args "$@"
+    check_privileges
+    detect_system
+    detect_ssh_port
+    detect_firewall_backend
+    install_packages
+    configure_firewall
+    configure_sysctl
+    configure_fail2ban
+    audit_listening_ports
+    print_summary
+}
+
+main "$@"
+

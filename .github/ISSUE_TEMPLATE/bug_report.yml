@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug or compatibility issue with secure-linux
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report an issue! Please fill out the details below so we can reproduce and fix it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distribution & Version
+      description: Output of `cat /etc/os-release` (e.g., Ubuntu 24.04, Fedora 41, Arch Linux, Rocky Linux 9, Alpine 3.20).
+      placeholder: "Ubuntu 24.04 LTS"
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command Run
+      description: Exact command and flags used to run `secure.sh`.
+      placeholder: "sudo ./secure.sh --allow-http"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Output / Logs
+      description: Paste any terminal output or error messages (redact private IPs or sensitive info).
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: false

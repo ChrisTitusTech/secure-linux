@@ -1,8 +1,16 @@
 [DEFAULT]
- ignoreip = 127.0.0.1/8 ::1
- bantime = 3600
- findtime = 600
- maxretry = 5
- 
+# Whitelist localhost (IPv4 and IPv6)
+ignoreip = 127.0.0.1/8 ::1
+
+# Ban duration (1 hour), failure window (10 minutes), and max retries
+bantime = 3600
+findtime = 600
+maxretry = 5
+
+# Auto-detect log backend (override with 'systemd' on journald-only systems)
+backend = auto
+
 [sshd]
- enabled = true
+enabled = true
+port = ssh
+
