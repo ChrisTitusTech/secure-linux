@@ -373,11 +373,16 @@ is_ufw_active() {
 }
 
 detect_firewall_backend() {
+    local firewalld_active=false
+    local ufw_active=false
+    is_firewalld_active && firewalld_active=true
+    is_ufw_active && ufw_active=true
+
     if [[ "$FIREWALL_PREF" != "auto" ]]; then
         FIREWALL_BACKEND="$FIREWALL_PREF"
-    elif is_firewalld_active; then
+    elif [[ "$firewalld_active" == true ]]; then
         FIREWALL_BACKEND="firewalld"
-    elif is_ufw_active; then
+    elif [[ "$ufw_active" == true ]]; then
         FIREWALL_BACKEND="ufw"
     elif command -v firewall-cmd >/dev/null 2>&1 && is_rhel_or_suse_family; then
         FIREWALL_BACKEND="firewalld"
@@ -387,6 +392,10 @@ detect_firewall_backend() {
         FIREWALL_BACKEND="firewalld"
     else
         FIREWALL_BACKEND="ufw"
+    fi
+
+    if [[ "$firewalld_active" == true && "$ufw_active" == true ]]; then
+        log_warn "Both firewalld and UFW are active; only '${FIREWALL_BACKEND}' will be configured. Review the other firewall to avoid conflicting rules."
     fi
     log_info "Selected firewall backend: ${FIREWALL_BACKEND}"
 }
