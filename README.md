@@ -20,7 +20,7 @@ A cross-distribution Linux baseline hardening script that configures a host fire
 ## What It Does
 
 1. **Package Management** — Installs the selected firewall (`ufw` or `firewalld`) and `fail2ban` if missing (including EPEL lookup on RHEL-family systems).
-2. **Firewall Hardening** — Automatically detects all configured SSH ports via `sshd -T` (falling back to `sshd_config`/`sshd_config.d`) to prevent lockouts, adds SSH rules (connection rate-limited on UFW; allowed on active zones with Fail2ban brute-force protection on firewalld), sets UFW default-deny incoming, and optionally opens HTTP/HTTPS or custom ports. Existing firewall allow rules are preserved (additive).
+2. **Firewall Hardening** — Automatically detects configured SSH ports via active `ssh.socket`/`sshd.socket` units or `sshd -T` (falling back to `sshd_config`/`sshd_config.d`), adds SSH rules (connection rate-limited on UFW; allowed on the default-route interface's zone — or the default zone if unbound/offline — with Fail2ban brute-force protection on firewalld), sets UFW default-deny incoming, and optionally opens HTTP/HTTPS or custom ports. Existing firewall allow rules are preserved (additive); on multi-zone firewalld hosts, configure any additional zones manually.
 3. **Kernel & Network Hardening (`/etc/sysctl.d/99-secure-linux.conf`)** — Applies safe, persistent drop-in hardening parameters:
    - Reverse path filtering (`rp_filter = 1`) for IP spoofing protection
    - SYN flood (`tcp_syncookies = 1`) and TIME-WAIT assassination (`tcp_rfc1337 = 1`) protection
@@ -61,7 +61,7 @@ sudo ./secure.sh --ssh-port 2222 --allow-port 443/tcp --allow-port 51820/udp
 | `--allow-http` | Allow inbound HTTP (`80/tcp`) and HTTPS (`443/tcp`) |
 | `--allow-port PORT[/PROTO]` | Allow an extra port (e.g., `8080/tcp`, `51820/udp`; bare port defaults to `tcp`); repeatable |
 | `--firewall BACKEND` | Force firewall backend: `auto`, `ufw`, or `firewalld` (default: `auto`) |
-| `--rp-filter MODE` | Reverse-path filtering mode: `1` (strict, default) or `2` (loose, for asymmetric/policy routing) |
+| `--rp-filter MODE` | Reverse-path filtering mode: `1` (strict, default) or `2` (loose, for asymmetric/policy routing). Sets `all` and `default`; Linux uses `max(all, interface)`, so check per-interface settings if strict mode is required on an interface already set to `2`. |
 | `--skip-packages` | Skip installing missing packages |
 | `--skip-firewall` | Skip firewall configuration |
 | `--skip-sysctl` | Skip kernel `sysctl` hardening |

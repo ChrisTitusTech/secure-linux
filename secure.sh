@@ -510,7 +510,7 @@ configure_ufw() {
     run_cmd ufw default deny incoming
     run_cmd ufw default allow outgoing
     run_cmd ufw --force enable
-    enable_and_start_service ufw || true
+    enable_and_start_service ufw
     if command -v docker >/dev/null 2>&1; then
         log_warn "Docker is detected: Docker manages iptables/nftables directly and may expose published container ports despite UFW rules. Bind containers to 127.0.0.1 or configure Docker firewall rules explicitly."
     fi
@@ -591,7 +591,7 @@ configure_firewalld() {
         done
     fi
 
-    if [[ "$started_before" == false && "$mode" == "offline" ]]; then
+    if [[ "$started_before" == true || "$mode" == "offline" ]]; then
         enable_and_start_service firewalld
     fi
 
