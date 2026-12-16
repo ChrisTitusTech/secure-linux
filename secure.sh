@@ -258,6 +258,47 @@ add_unique_ssh_port() {
     SSH_PORTS+=("$candidate")
 }
 
+extract_ssh_ports_from_config() {
+    awk '
+        BEGIN {
+            FS = "[ \t=]+"
+        }
+        {
+            sub(/\r$/, "")
+            sub(/^[ \t]+/, "")
+            if ($0 == "" || $0 ~ /^#/) next
+            key = tolower($1)
+            val = $2
+            gsub(/^"|"$/, "", val)
+            if (key == "port" && val ~ /^[0-9]+$/) {
+                ports[++n_ports] = val
+            } else if (key == "listenaddress" && val != "") {
+                has_la = 1
+                if (val ~ /^\[[^]]+\]:[0-9]+$/ || val ~ /^[^:]+:[0-9]+$/) {
+                    sub(/^.*:/, "", val)
+                    la_ports[++n_la_ports] = val
+                } else {
+                    has_implicit_la = 1
+                }
+            }
+        }
+        END {
+            for (i = 1; i <= n_la_ports; i++) {
+                print la_ports[i]
+            }
+            if (!has_la || has_implicit_la) {
+                if (n_ports > 0) {
+                    for (i = 1; i <= n_ports; i++) {
+                        print ports[i]
+                    }
+                } else if (has_implicit_la) {
+                    print "22"
+                }
+            }
+        }
+    ' "$@"
+}
+
 detect_ssh_port() {
     if [[ ${#SSH_PORTS[@]} -gt 0 ]]; then
         log_info "Using specified SSH port(s): ${SSH_PORTS[*]}"
@@ -291,31 +332,27 @@ detect_ssh_port() {
     if [[ ${#SSH_PORTS[@]} -eq 0 ]] && command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
         while IFS= read -r port_candidate; do
             add_unique_ssh_port "$port_candidate"
-        done < <(sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' || true)
+        done < <(sshd -T 2>/dev/null | extract_ssh_ports_from_config || true)
     fi
 
     if [[ ${#SSH_PORTS[@]} -eq 0 ]]; then
         local files=()
+        local f
         if [[ -d /etc/ssh/sshd_config.d ]]; then
             while IFS= read -r -d '' f; do
-                files+=("$f")
+                if [[ -r "$f" ]]; then
+                    files+=("$f")
+                fi
             done < <(find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' -print0 2>/dev/null | sort -z)
         fi
         if [[ -r /etc/ssh/sshd_config ]]; then
             files+=("/etc/ssh/sshd_config")
         fi
 
-        local f
         if [[ ${#files[@]} -gt 0 ]]; then
-            for f in "${files[@]}"; do
-                [[ -r "$f" ]] || continue
-                while IFS= read -r port_candidate; do
-                    add_unique_ssh_port "$port_candidate"
-                done < <(awk '
-                    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-                    tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }
-                ' "$f" 2>/dev/null || true)
-            done
+            while IFS= read -r port_candidate; do
+                add_unique_ssh_port "$port_candidate"
+            done < <(extract_ssh_ports_from_config "${files[@]}" 2>/dev/null || true)
         fi
     fi
 
