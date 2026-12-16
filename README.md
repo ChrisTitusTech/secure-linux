@@ -61,6 +61,7 @@ sudo ./secure.sh --ssh-port 2222 --allow-port 443/tcp --allow-port 51820/udp
 | `--allow-http` | Allow inbound HTTP (`80/tcp`) and HTTPS (`443/tcp`) |
 | `--allow-port PORT[/PROTO]` | Allow an extra port (e.g., `8080/tcp`, `51820/udp`; bare port defaults to `tcp`); repeatable |
 | `--firewall BACKEND` | Force firewall backend: `auto`, `ufw`, or `firewalld` (default: `auto`) |
+| `--rp-filter MODE` | Reverse-path filtering mode: `1` (strict, default) or `2` (loose, for asymmetric/policy routing) |
 | `--skip-packages` | Skip installing missing packages |
 | `--skip-firewall` | Skip firewall configuration |
 | `--skip-sysctl` | Skip kernel `sysctl` hardening |

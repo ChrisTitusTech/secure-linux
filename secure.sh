@@ -19,6 +19,7 @@ SSH_PORTS=()
 ALLOW_HTTP=false
 EXTRA_PORTS=()
 FIREWALL_PREF="auto"
+RP_FILTER_MODE="1"
 SKIP_PACKAGES=false
 SKIP_FIREWALL=false
 SKIP_SYSCTL=false
@@ -65,6 +66,7 @@ Options:
       --allow-http            Allow inbound HTTP (80/tcp) and HTTPS (443/tcp)
       --allow-port PORT[/PRO] Allow an additional port (e.g., 8080/tcp or 51820/udp; bare port defaults to tcp); repeatable
       --firewall BACKEND      Firewall backend: auto, ufw, or firewalld (default: auto)
+      --rp-filter MODE        Reverse-path filtering mode: 1 (strict, default) or 2 (loose, for asymmetric routing)
       --skip-packages         Skip installing missing packages
       --skip-firewall         Skip firewall configuration
       --skip-sysctl           Skip kernel sysctl hardening
@@ -146,6 +148,20 @@ parse_args() {
                     auto|ufw|firewalld) FIREWALL_PREF="$2" ;;
                     *)
                         log_error "Unsupported --firewall backend: '$2' (expected: auto, ufw, firewalld)"
+                        exit 1
+                        ;;
+                esac
+                shift 2
+                ;;
+            --rp-filter)
+                if [[ $# -lt 2 ]]; then
+                    log_error "Missing value for --rp-filter"
+                    exit 1
+                fi
+                case "$2" in
+                    1|2) RP_FILTER_MODE="$2" ;;
+                    *)
+                        log_error "Invalid --rp-filter mode: '$2' (expected: 1 or 2)"
                         exit 1
                         ;;
                 esac
@@ -248,7 +264,30 @@ detect_ssh_port() {
     fi
 
     local port_candidate
-    if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+        local sock_unit listen_line
+        for sock_unit in ssh.socket sshd.socket; do
+            if systemctl is-active --quiet "$sock_unit" 2>/dev/null; then
+                while IFS= read -r listen_line; do
+                    # Extract trailing port from ListenStream values like "22", "0.0.0.0:2222", or "[::]:2222"
+                    port_candidate="$(printf '%s' "$listen_line" | awk '{
+                        for (i = 1; i <= NF; i++) {
+                            if ($i ~ /:([0-9]+)$/) { sub(/^.*:/, "", $i); print $i }
+                            else if ($i ~ /^[0-9]+$/) { print $i }
+                        }
+                    }')"
+                    if [[ -n "$port_candidate" ]]; then
+                        local p
+                        while IFS= read -r p; do
+                            add_unique_ssh_port "$p"
+                        done <<< "$port_candidate"
+                    fi
+                done < <(systemctl show -p Listen --value "$sock_unit" 2>/dev/null || true)
+            fi
+        done
+    fi
+
+    if [[ ${#SSH_PORTS[@]} -eq 0 ]] && command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
         while IFS= read -r port_candidate; do
             add_unique_ssh_port "$port_candidate"
         done < <(sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' || true)
@@ -510,38 +549,34 @@ configure_firewalld() {
         fi
     fi
 
-    local zones=()
-    if [[ "$mode" == "online" ]]; then
-        local z
-        while IFS= read -r z; do
-            [[ -n "$z" ]] && zones+=("$z")
-        done < <(firewall-cmd --get-active-zones 2>/dev/null | awk '!/^[[:space:]]/ && NF > 0 { print $1 }' || true)
+    local target_zone=""
+    if [[ "$mode" == "online" ]] && command -v ip >/dev/null 2>&1; then
+        local default_dev
+        default_dev="$(ip route show default 2>/dev/null | awk 'NR==1 { for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }' || true)"
+        if [[ -n "$default_dev" ]]; then
+            target_zone="$(firewall-cmd --get-zone-of-interface="$default_dev" 2>/dev/null || true)"
+            [[ "$target_zone" == "no zone" ]] && target_zone=""
+        fi
     fi
 
-    local ssh_p zone
-    if [[ ${#zones[@]} -gt 0 ]]; then
-        for zone in "${zones[@]}"; do
-            for ssh_p in "${SSH_PORTS[@]}"; do
-                if [[ "$ssh_p" == "22" ]]; then
-                    apply_firewalld_rule "$mode" --zone="$zone" --add-service=ssh
-                else
-                    apply_firewalld_rule "$mode" --zone="$zone" --add-port="${ssh_p}/tcp"
-                fi
-            done
-        done
-    else
-        for ssh_p in "${SSH_PORTS[@]}"; do
-            if [[ "$ssh_p" == "22" ]]; then
-                apply_firewalld_rule "$mode" --add-service=ssh
-            else
-                apply_firewalld_rule "$mode" --add-port="${ssh_p}/tcp"
-            fi
-        done
+    local zone_args=()
+    if [[ -n "$target_zone" ]]; then
+        zone_args=(--zone="$target_zone")
+        log_info "Targeting firewalld zone '${target_zone}' (bound to default-route interface)."
     fi
+
+    local ssh_p
+    for ssh_p in "${SSH_PORTS[@]}"; do
+        if [[ "$ssh_p" == "22" ]]; then
+            apply_firewalld_rule "$mode" ${zone_args[@]+"${zone_args[@]}"} --add-service=ssh
+        else
+            apply_firewalld_rule "$mode" ${zone_args[@]+"${zone_args[@]}"} --add-port="${ssh_p}/tcp"
+        fi
+    done
 
     if [[ "$ALLOW_HTTP" == true ]]; then
-        apply_firewalld_rule "$mode" --add-service=http
-        apply_firewalld_rule "$mode" --add-service=https
+        apply_firewalld_rule "$mode" ${zone_args[@]+"${zone_args[@]}"} --add-service=http
+        apply_firewalld_rule "$mode" ${zone_args[@]+"${zone_args[@]}"} --add-service=https
     fi
 
     local port_spec normalized
@@ -552,7 +587,7 @@ configure_firewalld() {
             else
                 normalized="${port_spec}/tcp"
             fi
-            apply_firewalld_rule "$mode" --add-port="$normalized"
+            apply_firewalld_rule "$mode" ${zone_args[@]+"${zone_args[@]}"} --add-port="$normalized"
         done
     fi
 
@@ -561,11 +596,11 @@ configure_firewalld() {
     fi
 
     if [[ "$DRY_RUN" == false ]]; then
-        local default_zone default_target
-        default_zone="$(firewall-cmd --get-default-zone 2>/dev/null || true)"
-        default_target="$(firewall-cmd --permanent --zone="${default_zone:-public}" --get-target 2>/dev/null || true)"
-        if [[ "$default_zone" == "trusted" || "$default_target" == "ACCEPT" ]]; then
-            log_warn "firewalld default zone '${default_zone}' has target '${default_target}' (allows unsolicited inbound traffic); consider switching to a restrictive zone such as 'public' or 'drop'."
+        local check_zone="${target_zone:-$(firewall-cmd --get-default-zone 2>/dev/null || true)}"
+        local check_target
+        check_target="$(firewall-cmd --permanent --zone="${check_zone:-public}" --get-target 2>/dev/null || true)"
+        if [[ "$check_zone" == "trusted" || "$check_target" == "ACCEPT" ]]; then
+            log_warn "firewalld zone '${check_zone}' has target '${check_target}' (allows unsolicited inbound traffic); consider switching to a restrictive zone such as 'public' or 'drop'."
         fi
     fi
 
@@ -594,24 +629,13 @@ configure_sysctl() {
     log_info "Writing kernel hardening parameters to ${SYSCTL_CONF}..."
     backup_file "$SYSCTL_CONF"
 
-    # Use loose reverse-path filtering (2) on multi-homed hosts with multiple default routes
-    local rp_filter_mode=1
-    if command -v ip >/dev/null 2>&1; then
-        local default_routes
-        default_routes="$(ip route show default 2>/dev/null | wc -l | tr -d '[:space:]')"
-        if [[ "$default_routes" =~ ^[0-9]+$ ]] && (( default_routes > 1 )); then
-            rp_filter_mode=2
-            log_info "Multiple default routes detected (${default_routes}); using loose rp_filter = 2 to avoid breaking asymmetric routing."
-        fi
-    fi
-
     local sysctl_content
     sysctl_content="# Managed by secure-linux (${TIMESTAMP})
 # Cross-distribution baseline kernel & network hardening
 
 # --- Network: IP spoofing & SYN flood protection ---
-net.ipv4.conf.all.rp_filter = ${rp_filter_mode}
-net.ipv4.conf.default.rp_filter = ${rp_filter_mode}
+net.ipv4.conf.all.rp_filter = ${RP_FILTER_MODE}
+net.ipv4.conf.default.rp_filter = ${RP_FILTER_MODE}
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_rfc1337 = 1
 
