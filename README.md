@@ -70,7 +70,11 @@ sudo ./secure.sh --ssh-port 2222 --allow-port 443/tcp --allow-port 51820/udp
 
 ## Backups & Reverting
 
-Before modifying `/etc/sysctl.d/99-secure-linux.conf` or `/etc/fail2ban/jail.d/99-secure-linux.local`, `secure.sh` creates a timestamped backup (`*.bak.<timestamp>`) if the file already exists. Because all configuration uses drop-in directories, you can revert cleanly by removing those two files and reloading `sysctl --system` and `fail2ban`.
+Before modifying `/etc/sysctl.d/99-secure-linux.conf` or `/etc/fail2ban/jail.d/99-secure-linux.local`, `secure.sh` creates a timestamped backup (`*.bak.<timestamp>`) if the file already exists.
+
+To revert:
+- **Fail2ban**: Restore the previous backup (`mv /etc/fail2ban/jail.d/99-secure-linux.local.bak.<timestamp> /etc/fail2ban/jail.d/99-secure-linux.local`) or remove `/etc/fail2ban/jail.d/99-secure-linux.local` if none existed, then restart `fail2ban`.
+- **Sysctl**: Restore the previous backup or remove `/etc/sysctl.d/99-secure-linux.conf`. Note that `sysctl --system` only reapplies keys defined in remaining files; reboot the host (or reset individual keys with `sysctl -w`) to restore default live kernel values.
 
 ## Contributing
 

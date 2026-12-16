@@ -236,29 +236,39 @@ detect_ssh_port() {
     fi
 
     local detected=""
-    local files=()
-    if [[ -d /etc/ssh/sshd_config.d ]]; then
-        while IFS= read -r -d '' f; do
-            files+=("$f")
-        done < <(find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' -print0 2>/dev/null | sort -z)
-    fi
-    if [[ -r /etc/ssh/sshd_config ]]; then
-        files+=("/etc/ssh/sshd_config")
+    if command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        local sshd_port
+        sshd_port="$(sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }' || true)"
+        if [[ -n "$sshd_port" ]] && validate_port_number "$sshd_port"; then
+            detected="$sshd_port"
+        fi
     fi
 
-    local f port_candidate
-    if [[ ${#files[@]} -gt 0 ]]; then
-        for f in "${files[@]}"; do
-            [[ -r "$f" ]] || continue
-            port_candidate="$(awk '
-                /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-                tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }
-            ' "$f" 2>/dev/null || true)"
-            if [[ -n "$port_candidate" ]] && validate_port_number "$port_candidate"; then
-                detected="$port_candidate"
-                break
-            fi
-        done
+    if [[ -z "$detected" ]]; then
+        local files=()
+        if [[ -d /etc/ssh/sshd_config.d ]]; then
+            while IFS= read -r -d '' f; do
+                files+=("$f")
+            done < <(find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' -print0 2>/dev/null | sort -z)
+        fi
+        if [[ -r /etc/ssh/sshd_config ]]; then
+            files+=("/etc/ssh/sshd_config")
+        fi
+
+        local f port_candidate
+        if [[ ${#files[@]} -gt 0 ]]; then
+            for f in "${files[@]}"; do
+                [[ -r "$f" ]] || continue
+                port_candidate="$(awk '
+                    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+                    tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }
+                ' "$f" 2>/dev/null || true)"
+                if [[ -n "$port_candidate" ]] && validate_port_number "$port_candidate"; then
+                    detected="$port_candidate"
+                    break
+                fi
+            done
+        fi
     fi
 
     local source_label="default"
@@ -350,8 +360,15 @@ install_packages() {
         fi
     fi
 
-    if [[ "$SKIP_FAIL2BAN" == false ]] && ! command -v fail2ban-server >/dev/null 2>&1; then
-        pkgs+=("fail2ban")
+    if [[ "$SKIP_FAIL2BAN" == false ]]; then
+        if ! command -v fail2ban-server >/dev/null 2>&1; then
+            pkgs+=("fail2ban")
+        fi
+        if [[ "$PKG_MANAGER" == "apt" && "$INIT_SYSTEM" == "systemd" && ! -f /var/log/auth.log && ! -f /var/log/secure ]]; then
+            if ! dpkg -s python3-systemd >/dev/null 2>&1; then
+                pkgs+=("python3-systemd")
+            fi
+        fi
     fi
 
     if [[ ${#pkgs[@]} -eq 0 ]]; then
@@ -384,7 +401,8 @@ install_packages() {
             run_cmd yum install -y "${pkgs[@]}"
             ;;
         pacman)
-            run_cmd pacman -Sy --noconfirm --needed "${pkgs[@]}"
+            # Avoid partial upgrades (-Sy without -u); install from current sync DB
+            run_cmd pacman -S --noconfirm --needed "${pkgs[@]}"
             ;;
         zypper)
             run_cmd zypper --non-interactive install --no-recommends "${pkgs[@]}"
@@ -400,13 +418,12 @@ install_packages() {
 
 configure_ufw() {
     if ! command -v ufw >/dev/null 2>&1 && [[ "$DRY_RUN" == false ]]; then
-        log_warn "ufw is not installed; skipping UFW configuration."
-        return 0
+        log_error "ufw is not installed; install it or pass --skip-firewall."
+        return 1
     fi
 
     log_info "Configuring UFW firewall rules..."
-    run_cmd ufw default deny incoming
-    run_cmd ufw default allow outgoing
+    # Add SSH rule before tightening incoming policy so an active UFW never locks out SSH
     run_cmd ufw limit "${SSH_PORT}/tcp" comment 'SSH rate-limited'
 
     if [[ "$ALLOW_HTTP" == true ]]; then
@@ -421,29 +438,54 @@ configure_ufw() {
         done
     fi
 
+    run_cmd ufw default deny incoming
+    run_cmd ufw default allow outgoing
     run_cmd ufw --force enable
     enable_and_start_service ufw || true
     log_ok "UFW configured and enabled."
 }
 
+apply_firewalld_rule() {
+    local mode="$1"
+    shift
+    case "$mode" in
+        offline)
+            run_cmd firewall-offline-cmd "$@"
+            ;;
+        online)
+            run_cmd firewall-cmd --permanent "$@"
+            run_cmd firewall-cmd "$@"
+            ;;
+    esac
+}
+
 configure_firewalld() {
     if ! command -v firewall-cmd >/dev/null 2>&1 && [[ "$DRY_RUN" == false ]]; then
-        log_warn "firewall-cmd is not installed; skipping firewalld configuration."
-        return 0
+        log_error "firewall-cmd is not installed; install firewalld or pass --skip-firewall."
+        return 1
     fi
 
     log_info "Configuring firewalld rules..."
-    enable_and_start_service firewalld || true
+    local mode="online"
+    local started_before=true
+    if ! firewall-cmd --state >/dev/null 2>&1; then
+        started_before=false
+        if command -v firewall-offline-cmd >/dev/null 2>&1; then
+            mode="offline"
+        else
+            enable_and_start_service firewalld
+        fi
+    fi
 
     if [[ "$SSH_PORT" == "22" ]]; then
-        run_cmd firewall-cmd --permanent --add-service=ssh
+        apply_firewalld_rule "$mode" --add-service=ssh
     else
-        run_cmd firewall-cmd --permanent --add-port="${SSH_PORT}/tcp"
+        apply_firewalld_rule "$mode" --add-port="${SSH_PORT}/tcp"
     fi
 
     if [[ "$ALLOW_HTTP" == true ]]; then
-        run_cmd firewall-cmd --permanent --add-service=http
-        run_cmd firewall-cmd --permanent --add-service=https
+        apply_firewalld_rule "$mode" --add-service=http
+        apply_firewalld_rule "$mode" --add-service=https
     fi
 
     local port_spec normalized
@@ -454,12 +496,24 @@ configure_firewalld() {
             else
                 normalized="${port_spec}/tcp"
             fi
-            run_cmd firewall-cmd --permanent --add-port="$normalized"
+            apply_firewalld_rule "$mode" --add-port="$normalized"
         done
     fi
 
-    run_cmd firewall-cmd --reload
-    log_ok "firewalld configured and reloaded."
+    if [[ "$started_before" == false && "$mode" == "offline" ]]; then
+        enable_and_start_service firewalld
+    fi
+
+    if [[ "$DRY_RUN" == false ]]; then
+        local default_zone default_target
+        default_zone="$(firewall-cmd --get-default-zone 2>/dev/null || true)"
+        default_target="$(firewall-cmd --permanent --zone="${default_zone:-public}" --get-target 2>/dev/null || true)"
+        if [[ "$default_zone" == "trusted" || "$default_target" == "ACCEPT" ]]; then
+            log_warn "firewalld default zone '${default_zone}' has target '${default_target}' (allows unsolicited inbound traffic); consider switching to a restrictive zone such as 'public' or 'drop'."
+        fi
+    fi
+
+    log_ok "firewalld configured and active."
 }
 
 configure_firewall() {
@@ -570,15 +624,19 @@ configure_fail2ban() {
     fi
 
     local banaction_line=""
-    if [[ "$FIREWALL_BACKEND" == "ufw" && -f /etc/fail2ban/action.d/ufw.conf ]]; then
-        banaction_line="banaction = ufw"
-    elif [[ "$FIREWALL_BACKEND" == "firewalld" && -f /etc/fail2ban/action.d/firewallcmd-rich-rules.conf ]]; then
-        banaction_line="banaction = firewallcmd-rich-rules"
+    if [[ "$SKIP_FIREWALL" == false ]]; then
+        if [[ "$FIREWALL_BACKEND" == "ufw" && -f /etc/fail2ban/action.d/ufw.conf ]]; then
+            banaction_line="banaction = ufw"
+        elif [[ "$FIREWALL_BACKEND" == "firewalld" && -f /etc/fail2ban/action.d/firewallcmd-rich-rules.conf ]]; then
+            banaction_line="banaction = firewallcmd-rich-rules"
+        fi
     fi
 
     local f2b_content
     f2b_content="# Managed by secure-linux (${TIMESTAMP})
-[DEFAULT]
+[sshd]
+enabled = true
+port = ${SSH_PORT}
 ignoreip = 127.0.0.1/8 ::1
 bantime = 3600
 findtime = 600
@@ -590,14 +648,13 @@ backend = ${f2b_backend}"
 ${banaction_line}"
     fi
 
-    f2b_content="${f2b_content}
-
-[sshd]
-enabled = true
-port = ${SSH_PORT}"
-
     log_info "Writing Fail2ban drop-in config to ${FAIL2BAN_DROPIN}..."
-    backup_file "$FAIL2BAN_DROPIN"
+    local had_existing=false
+    local f2b_backup="${FAIL2BAN_DROPIN}.bak.${TIMESTAMP}"
+    if [[ -f "$FAIL2BAN_DROPIN" ]]; then
+        had_existing=true
+        backup_file "$FAIL2BAN_DROPIN"
+    fi
 
     if [[ "$DRY_RUN" == true ]]; then
         printf '[DRY-RUN] Write %s:\n%s\n' "$FAIL2BAN_DROPIN" "$f2b_content"
@@ -611,7 +668,13 @@ port = ${SSH_PORT}"
 
     if command -v fail2ban-client >/dev/null 2>&1; then
         if ! fail2ban-client -t >/dev/null 2>&1; then
-            log_warn "fail2ban-client configuration test reported an issue; check with: fail2ban-client -t"
+            log_error "fail2ban-client configuration test failed; rolling back ${FAIL2BAN_DROPIN}."
+            if [[ "$had_existing" == true && -f "$f2b_backup" ]]; then
+                mv -f "$f2b_backup" "$FAIL2BAN_DROPIN"
+            else
+                rm -f "$FAIL2BAN_DROPIN"
+            fi
+            return 1
         fi
     fi
 

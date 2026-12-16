@@ -12,10 +12,13 @@ Only the latest version on the `master` branch is actively supported with securi
 
 If you discover a security vulnerability or a hardening misconfiguration that could expose systems (for example, an unintended firewall bypass, privilege escalation, or unsafe configuration), please **do not** open a public GitHub issue.
 
-Instead, report it privately using GitHub's built-in Private Vulnerability Reporting:
+Instead, please report it privately by emailing **contact@christitus.com** with the subject `[Security] secure-linux: <short summary>`.
 
-1. Navigate to the **Security** tab of this repository.
-2. Click **Advisories** -> **Report a vulnerability**.
-3. Provide a clear description of the issue, affected Linux distribution(s), reproduction steps, and any suggested mitigation.
+Include:
+1. A clear description of the issue and its impact.
+2. Affected Linux distribution(s) and version(s).
+3. Reproduction steps and any suggested mitigation.
+
+If GitHub Private Vulnerability Reporting is enabled on this repository, you may also submit a report via the **Security** -> **Advisories** tab.
 
 We will review and respond to reports as quickly as possible and coordinate a fix before public disclosure.
