@@ -369,7 +369,7 @@ is_firewalld_active() {
 }
 
 is_ufw_active() {
-    command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'
+    command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi '^Status: active'
 }
 
 detect_firewall_backend() {
@@ -395,18 +395,18 @@ enable_and_restart_service() {
     local svc="$1"
     case "$INIT_SYSTEM" in
         systemd)
-            run_cmd systemctl enable "$svc"
+            run_cmd systemctl enable "$svc" || return 1
             run_cmd systemctl restart "$svc"
             ;;
         openrc)
-            run_cmd rc-update add "$svc" default
+            run_cmd rc-update add "$svc" default || return 1
             run_cmd rc-service "$svc" restart
             ;;
         sysvinit)
             if command -v update-rc.d >/dev/null 2>&1; then
-                run_cmd update-rc.d "$svc" defaults
+                run_cmd update-rc.d "$svc" defaults || return 1
             elif command -v chkconfig >/dev/null 2>&1; then
-                run_cmd chkconfig "$svc" on
+                run_cmd chkconfig "$svc" on || return 1
             fi
             run_cmd service "$svc" restart
             ;;
@@ -423,14 +423,14 @@ enable_and_start_service() {
             run_cmd systemctl enable --now "$svc"
             ;;
         openrc)
-            run_cmd rc-update add "$svc" default
+            run_cmd rc-update add "$svc" default || return 1
             run_cmd rc-service "$svc" start
             ;;
         sysvinit)
             if command -v update-rc.d >/dev/null 2>&1; then
-                run_cmd update-rc.d "$svc" defaults
+                run_cmd update-rc.d "$svc" defaults || return 1
             elif command -v chkconfig >/dev/null 2>&1; then
-                run_cmd chkconfig "$svc" on
+                run_cmd chkconfig "$svc" on || return 1
             fi
             run_cmd service "$svc" start
             ;;
@@ -459,8 +459,10 @@ install_packages() {
         if ! command -v fail2ban-server >/dev/null 2>&1; then
             pkgs+=("fail2ban")
         fi
-        if [[ "$PKG_MANAGER" == "apt" && "$INIT_SYSTEM" == "systemd" && ! -f /var/log/auth.log && ! -f /var/log/secure ]]; then
-            if ! dpkg -s python3-systemd >/dev/null 2>&1; then
+        if [[ "$INIT_SYSTEM" == "systemd" && ! -f /var/log/auth.log && ! -f /var/log/secure ]]; then
+            if [[ "$PKG_MANAGER" == "apt" ]] && ! dpkg -s python3-systemd >/dev/null 2>&1; then
+                pkgs+=("python3-systemd")
+            elif [[ "$PKG_MANAGER" == "dnf" || "$PKG_MANAGER" == "yum" ]] && ! rpm -q python3-systemd >/dev/null 2>&1; then
                 pkgs+=("python3-systemd")
             fi
         fi
