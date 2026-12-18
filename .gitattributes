@@ -1,0 +1,7 @@
+# Ensure consistent LF line endings for shell scripts and Linux config files
+* text=auto eol=lf
+*.sh text eol=lf
+*.local text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf

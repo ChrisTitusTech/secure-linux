@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/ChrisTitusTech/secure-linux/blob/master/SECURITY.md
+    about: Privately report security vulnerabilities or unsafe hardening defaults.
