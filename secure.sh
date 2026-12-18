@@ -82,9 +82,14 @@ Examples:
 EOF
 }
 
+join_space() {
+    local IFS=' '
+    printf '%s' "$*"
+}
+
 run_cmd() {
     if [[ "$DRY_RUN" == true ]]; then
-        printf '[DRY-RUN] %s\n' "$*"
+        printf '[DRY-RUN] %s\n' "$(join_space "$@")"
         return 0
     fi
     "$@"
@@ -301,7 +306,7 @@ extract_ssh_ports_from_config() {
 
 detect_ssh_port() {
     if [[ ${#SSH_PORTS[@]} -gt 0 ]]; then
-        log_info "Using specified SSH port(s): ${SSH_PORTS[*]}"
+        log_info "Using specified SSH port(s): $(join_space "${SSH_PORTS[@]}")"
         return 0
     fi
 
@@ -329,13 +334,157 @@ detect_ssh_port() {
         done
     fi
 
-    if [[ ${#SSH_PORTS[@]} -eq 0 ]] && command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-        while IFS= read -r port_candidate; do
-            add_unique_ssh_port "$port_candidate"
-        done < <(sshd -T 2>/dev/null | extract_ssh_ports_from_config || true)
+    local socket_activated=false
+    if [[ ${#SSH_PORTS[@]} -gt 0 ]]; then
+        socket_activated=true
     fi
 
-    if [[ ${#SSH_PORTS[@]} -eq 0 ]]; then
+    local sshd_extra_args=()
+    if [[ "$socket_activated" == false ]]; then
+        local sshd_pids=()
+        local svc_unit pid pid_file
+        if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+            for svc_unit in ssh.service sshd.service; do
+                if systemctl is-active --quiet "$svc_unit" 2>/dev/null; then
+                    pid="$(systemctl show -p MainPID --value "$svc_unit" 2>/dev/null || true)"
+                    if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+                        local seen=false existing_pid
+                        if [[ ${#sshd_pids[@]} -gt 0 ]]; then
+                            for existing_pid in "${sshd_pids[@]}"; do
+                                [[ "$existing_pid" == "$pid" ]] && seen=true && break
+                            done
+                        fi
+                        if [[ "$seen" == false ]]; then
+                            sshd_pids+=("$pid")
+                        fi
+                    fi
+                fi
+            done
+        fi
+        if [[ ${#sshd_pids[@]} -eq 0 ]]; then
+            for pid_file in /run/sshd.pid /var/run/sshd.pid; do
+                if [[ -r "$pid_file" ]]; then
+                    pid="$(awk 'NR==1 { print $1; exit }' "$pid_file" 2>/dev/null || true)"
+                    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [[ -r "/proc/${pid}/comm" ]] && [[ "$(cat "/proc/${pid}/comm" 2>/dev/null || true)" == "sshd" ]]; then
+                        sshd_pids+=("$pid")
+                        break
+                    fi
+                fi
+            done
+        fi
+
+        if [[ ${#sshd_pids[@]} -gt 0 ]]; then
+            if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v ss >/dev/null 2>&1; then
+                for pid in "${sshd_pids[@]}"; do
+                    while IFS= read -r port_candidate; do
+                        add_unique_ssh_port "$port_candidate"
+                    done < <(ss -tlpn 2>/dev/null | awk -v pid="$pid" '
+                        $1 == "LISTEN" && index($0, "pid=" pid) > 0 && $0 ~ ("pid=" pid "([^0-9]|$)") {
+                            if ($4 ~ /:([0-9]+)$/) {
+                                sub(/^.*:/, "", $4)
+                                print $4
+                            }
+                        }
+                    ' || true)
+                done
+            fi
+
+            local arg_line
+            for pid in "${sshd_pids[@]}"; do
+                if [[ -r "/proc/${pid}/cmdline" ]]; then
+                    while IFS= read -r arg_line; do
+                        [[ -n "$arg_line" ]] && sshd_extra_args+=("$arg_line")
+                    done < <(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null | awk '
+                            function handle_token(tok,    lower, val) {
+                                gsub(/^["'\'']|["'\'']$/, "", tok)
+                                lower = tolower(tok)
+                                if (expect_port) {
+                                    if (tok ~ /^[0-9]+$/) { print "-p"; print tok }
+                                    expect_port = 0
+                                    return
+                                }
+                                if (expect_opt_port) {
+                                    if (tok ~ /^[0-9]+$/) { print "-o"; print "Port=" tok }
+                                    expect_opt_port = 0
+                                    return
+                                }
+                                if (expect_file) {
+                                    if (tok != "") { print "-f"; print tok }
+                                    expect_file = 0
+                                    return
+                                }
+                                if (expect_la) {
+                                    if (tok != "") { print "-o"; print "ListenAddress=" tok }
+                                    expect_la = 0
+                                    return
+                                }
+                                if (expect_opt) {
+                                    expect_opt = 0
+                                    if (lower == "port") {
+                                        expect_opt_port = 1
+                                    } else if (lower ~ /^port[ \t=]+[0-9]+$/) {
+                                        val = tok; sub(/^[^ \t=]+[ \t=]+/, "", val)
+                                        print "-o"; print "Port=" val
+                                    } else if (lower == "listenaddress") {
+                                        expect_la = 1
+                                    } else if (lower ~ /^listenaddress[ \t=]+.+/) {
+                                        val = tok; sub(/^[^ \t=]+[ \t=]+/, "", val)
+                                        print "-o"; print "ListenAddress=" val
+                                    }
+                                    return
+                                }
+                                if (tok ~ /^-[46Ddeq]*p$/) {
+                                    expect_port = 1
+                                } else if (tok ~ /^-[46Ddeq]*p[0-9]+$/) {
+                                    sub(/^-[46Ddeq]*p/, "", tok)
+                                    print "-p"; print tok
+                                } else if (tok ~ /^-[46Ddeq]*f$/) {
+                                    expect_file = 1
+                                } else if (tok ~ /^-[46Ddeq]*f.+/) {
+                                    sub(/^-[46Ddeq]*f/, "", tok)
+                                    print "-f"; print tok
+                                } else if (tok ~ /^-[46Ddeq]*o$/) {
+                                    expect_opt = 1
+                                } else if (tok ~ /^-[46Ddeq]*o.+/) {
+                                    sub(/^-[46Ddeq]*o/, "", tok)
+                                    expect_opt = 1
+                                    handle_token(tok)
+                                }
+                            }
+                            NR == 1 && $0 ~ /^sshd: / {
+                                for (i = 1; i <= NF; i++) handle_token($i)
+                                next
+                            }
+                            {
+                                handle_token($0)
+                            }
+                    ' || true)
+                fi
+            done
+        fi
+    fi
+
+    local config_ports_found=false
+    if [[ "$socket_activated" == false ]] && command -v sshd >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        if [[ ${#sshd_extra_args[@]} -gt 0 ]]; then
+            while IFS= read -r port_candidate; do
+                if validate_port_number "$port_candidate"; then
+                    config_ports_found=true
+                    add_unique_ssh_port "$port_candidate"
+                fi
+            done < <(sshd -T "${sshd_extra_args[@]}" 2>/dev/null | extract_ssh_ports_from_config || true)
+        fi
+        if [[ "$config_ports_found" == false ]]; then
+            while IFS= read -r port_candidate; do
+                if validate_port_number "$port_candidate"; then
+                    config_ports_found=true
+                    add_unique_ssh_port "$port_candidate"
+                fi
+            done < <(sshd -T 2>/dev/null | extract_ssh_ports_from_config || true)
+        fi
+    fi
+
+    if [[ "$socket_activated" == false && "$config_ports_found" == false ]]; then
         local files=()
         local f
         if [[ -d /etc/ssh/sshd_config.d ]]; then
@@ -361,7 +510,7 @@ detect_ssh_port() {
         SSH_PORTS=("22")
         source_label="default"
     fi
-    log_info "Using SSH port(s): ${SSH_PORTS[*]} (${source_label})"
+    log_info "Using SSH port(s): $(join_space "${SSH_PORTS[@]}") (${source_label})"
 }
 
 is_firewalld_active() {
@@ -471,8 +620,10 @@ install_packages() {
         if [[ "$INIT_SYSTEM" == "systemd" && ! -f /var/log/auth.log && ! -f /var/log/secure ]]; then
             if [[ "$PKG_MANAGER" == "apt" ]] && ! dpkg -s python3-systemd >/dev/null 2>&1; then
                 pkgs+=("python3-systemd")
-            elif [[ "$PKG_MANAGER" == "dnf" || "$PKG_MANAGER" == "yum" ]] && ! rpm -q python3-systemd >/dev/null 2>&1; then
+            elif [[ "$PKG_MANAGER" == "dnf" || "$PKG_MANAGER" == "yum" || "$PKG_MANAGER" == "zypper" ]] && ! rpm -q --whatprovides python3-systemd >/dev/null 2>&1; then
                 pkgs+=("python3-systemd")
+            elif [[ "$PKG_MANAGER" == "pacman" ]] && ! pacman -Q python-systemd >/dev/null 2>&1; then
+                pkgs+=("python-systemd")
             fi
         fi
     fi
@@ -482,7 +633,7 @@ install_packages() {
         return 0
     fi
 
-    log_info "Installing missing packages (${pkgs[*]}) via ${PKG_MANAGER}..."
+    log_info "Installing missing packages ($(join_space "${pkgs[@]}")) via ${PKG_MANAGER}..."
     case "$PKG_MANAGER" in
         apt)
             run_cmd env DEBIAN_FRONTEND=noninteractive apt-get update -qq
@@ -521,15 +672,51 @@ install_packages() {
             run_cmd apk add --no-cache "${pkgs[@]}"
             ;;
         *)
-            log_warn "No supported package manager found. Please install manually: ${pkgs[*]}"
+            log_warn "No supported package manager found. Please install manually: $(join_space "${pkgs[@]}")"
             ;;
     esac
+}
+
+is_ipv6_ssh_session() {
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        [[ "$SSH_CONNECTION" == *:*:* ]]
+        return $?
+    fi
+    if command -v who >/dev/null 2>&1; then
+        local remote_host
+        remote_host="$(who -m 2>/dev/null | awk 'match($0, /\([^)]+\)/) { print substr($0, RSTART + 1, RLENGTH - 2); exit }' || true)"
+        [[ "$remote_host" == *:*:* && "$remote_host" =~ ^[0-9a-fA-F:.]+(%[^[:space:]]+)?$ ]]
+        return $?
+    fi
+    return 1
 }
 
 configure_ufw() {
     if ! command -v ufw >/dev/null 2>&1 && [[ "$DRY_RUN" == false ]]; then
         log_error "ufw is not installed; install it or pass --skip-firewall."
         return 1
+    fi
+
+    local ufw_ipv6=""
+    if [[ -r /etc/default/ufw ]]; then
+        ufw_ipv6="$(awk -F= '
+            /^[[:space:]]*IPV6[[:space:]]*=/ {
+                val = $2
+                sub(/[[:space:]]*#.*$/, "", val)
+                gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", val)
+                last = tolower(val)
+            }
+            END { print last }
+        ' /etc/default/ufw 2>/dev/null || true)"
+    fi
+    if [[ "$ufw_ipv6" == "no" ]]; then
+        if is_ipv6_ssh_session; then
+            log_error "UFW is configured with IPV6=no in /etc/default/ufw while the current SSH session uses IPv6; aborting to avoid lockout. Set IPV6=yes in /etc/default/ufw or pass --skip-firewall."
+            return 1
+        fi
+        if [[ -d /proc/sys/net/ipv6 ]]; then
+            log_warn "UFW is configured with IPV6=no in /etc/default/ufw on an IPv6-enabled host: UFW will not install IPv6 allow rules, which can disrupt IPv6 SSH sessions or leave IPv6 traffic unmanaged. Set IPV6=yes in /etc/default/ufw if you want UFW to manage IPv6."
+        fi
     fi
 
     log_info "Configuring UFW firewall rules..."
@@ -873,7 +1060,7 @@ print_summary() {
     fi
     log_info "Summary:"
     log_info "  OS / Init       : ${DISTRO_NAME} / ${INIT_SYSTEM}"
-    log_info "  Firewall        : $([[ "$SKIP_FIREWALL" == true ]] && echo "skipped" || echo "${FIREWALL_BACKEND} (SSH port(s): ${SSH_PORTS[*]})")"
+    log_info "  Firewall        : $([[ "$SKIP_FIREWALL" == true ]] && echo "skipped" || echo "${FIREWALL_BACKEND} (SSH port(s): $(join_space "${SSH_PORTS[@]}"))")"
     log_info "  Sysctl drop-in  : $([[ "$SKIP_SYSCTL" == true ]] && echo "skipped" || echo "${SYSCTL_CONF}")"
     log_info "  Fail2ban drop-in: $([[ "$SKIP_FAIL2BAN" == true ]] && echo "skipped" || echo "${FAIL2BAN_DROPIN}")"
 }
