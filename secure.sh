@@ -97,7 +97,7 @@ run_cmd() {
 
 backup_file() {
     local target="$1"
-    if [[ -f "$target" ]]; then
+    if [[ -f "$target" || -L "$target" ]]; then
         local backup="${target}.bak.${TIMESTAMP}"
         log_info "Backing up ${target} -> ${backup}"
         run_cmd cp -a "$target" "$backup"
@@ -677,18 +677,33 @@ install_packages() {
     esac
 }
 
-is_ipv6_ssh_session() {
+classify_session_family() {
     if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        [[ "$SSH_CONNECTION" == *:*:* ]]
-        return $?
+        if [[ "$SSH_CONNECTION" == *:*:* ]]; then
+            printf 'ipv6'
+        else
+            printf 'non-ipv6'
+        fi
+        return 0
     fi
     if command -v who >/dev/null 2>&1; then
-        local remote_host
-        remote_host="$(who -m 2>/dev/null | awk 'match($0, /\([^)]+\)/) { print substr($0, RSTART + 1, RLENGTH - 2); exit }' || true)"
-        [[ "$remote_host" == *:*:* && "$remote_host" =~ ^[0-9a-fA-F:.]+(%[^[:space:]]+)?$ ]]
-        return $?
+        local who_line remote_host
+        who_line="$(who -m 2>/dev/null || true)"
+        if [[ -n "$who_line" ]]; then
+            remote_host="$(printf '%s\n' "$who_line" | awk 'match($0, /\([^)]+\)/) { print substr($0, RSTART + 1, RLENGTH - 2); exit }')"
+            if [[ -z "$remote_host" ]]; then
+                printf 'non-ipv6'
+            elif [[ "$remote_host" == *:*:* && "$remote_host" =~ ^[0-9a-fA-F:.]+(%[^[:space:]]+)?$ ]]; then
+                printf 'ipv6'
+            elif [[ "$remote_host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$remote_host" =~ ^:[0-9]+(\.[0-9]+)?$ ]]; then
+                printf 'non-ipv6'
+            else
+                printf 'unknown'
+            fi
+            return 0
+        fi
     fi
-    return 1
+    printf 'unknown'
 }
 
 configure_ufw() {
@@ -710,11 +725,17 @@ configure_ufw() {
         ' /etc/default/ufw 2>/dev/null || true)"
     fi
     if [[ "$ufw_ipv6" == "no" ]]; then
-        if is_ipv6_ssh_session; then
+        local session_family
+        session_family="$(classify_session_family)"
+        if [[ "$session_family" == "ipv6" ]]; then
             log_error "UFW is configured with IPV6=no in /etc/default/ufw while the current SSH session uses IPv6; aborting to avoid lockout. Set IPV6=yes in /etc/default/ufw or pass --skip-firewall."
             return 1
         fi
         if [[ -d /proc/sys/net/ipv6 ]]; then
+            if [[ "$session_family" == "unknown" ]]; then
+                log_error "UFW is configured with IPV6=no in /etc/default/ufw on an IPv6-enabled host and the current session address family cannot be determined; aborting to avoid IPv6 SSH lockout. Set IPV6=yes in /etc/default/ufw or pass --skip-firewall."
+                return 1
+            fi
             log_warn "UFW is configured with IPV6=no in /etc/default/ufw on an IPv6-enabled host: UFW will not install IPv6 allow rules, which can disrupt IPv6 SSH sessions or leave IPv6 traffic unmanaged. Set IPV6=yes in /etc/default/ufw if you want UFW to manage IPv6."
         fi
     fi
@@ -805,9 +826,13 @@ configure_firewalld() {
     fi
 
     local zone_args=()
-    if [[ -n "$target_zone" ]]; then
-        zone_args=(--zone="$target_zone")
-        log_info "Targeting firewalld zone '${target_zone}' (bound to default-route interface)."
+    if [[ -n "$FIREWALLD_TARGET_ZONE" ]]; then
+        zone_args=(--zone="$FIREWALLD_TARGET_ZONE")
+        if [[ -n "$target_zone" ]]; then
+            log_info "Targeting firewalld zone '${FIREWALLD_TARGET_ZONE}' (bound to default-route interface)."
+        else
+            log_info "Targeting firewalld default zone '${FIREWALLD_TARGET_ZONE}'."
+        fi
     fi
 
     local ssh_p
@@ -932,8 +957,13 @@ kernel.yama.ptrace_scope = 1"
     fi
 
     mkdir -p /etc/sysctl.d
-    printf '%s\n' "$sysctl_content" > "$SYSCTL_CONF"
-    chmod 0644 "$SYSCTL_CONF"
+    local sysctl_tmp
+    sysctl_tmp="$(mktemp /etc/sysctl.d/.99-secure-linux.XXXXXX)"
+    if ! printf '%s\n' "$sysctl_content" > "$sysctl_tmp" || ! chmod 0644 "$sysctl_tmp" || ! mv -f "$sysctl_tmp" "$SYSCTL_CONF"; then
+        rm -f "$sysctl_tmp"
+        log_error "Failed to write ${SYSCTL_CONF}."
+        return 1
+    fi
 
     if sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1; then
         log_ok "Kernel sysctl parameters applied from ${SYSCTL_CONF}."
@@ -993,7 +1023,7 @@ ${banaction_line}"
     log_info "Writing Fail2ban drop-in config to ${FAIL2BAN_DROPIN}..."
     local had_existing=false
     local f2b_backup="${FAIL2BAN_DROPIN}.bak.${TIMESTAMP}"
-    if [[ -f "$FAIL2BAN_DROPIN" ]]; then
+    if [[ -f "$FAIL2BAN_DROPIN" || -L "$FAIL2BAN_DROPIN" ]]; then
         had_existing=true
         backup_file "$FAIL2BAN_DROPIN"
     fi
@@ -1005,13 +1035,18 @@ ${banaction_line}"
     fi
 
     mkdir -p /etc/fail2ban/jail.d
-    printf '%s\n' "$f2b_content" > "$FAIL2BAN_DROPIN"
-    chmod 0644 "$FAIL2BAN_DROPIN"
+    local f2b_tmp
+    f2b_tmp="$(mktemp /etc/fail2ban/jail.d/.99-secure-linux.XXXXXX)"
+    if ! printf '%s\n' "$f2b_content" > "$f2b_tmp" || ! chmod 0644 "$f2b_tmp" || ! mv -f "$f2b_tmp" "$FAIL2BAN_DROPIN"; then
+        rm -f "$f2b_tmp"
+        log_error "Failed to write ${FAIL2BAN_DROPIN}."
+        return 1
+    fi
 
     if command -v fail2ban-client >/dev/null 2>&1; then
         if ! fail2ban-client -t >/dev/null 2>&1; then
             log_error "fail2ban-client configuration test failed; rolling back ${FAIL2BAN_DROPIN}."
-            if [[ "$had_existing" == true && -f "$f2b_backup" ]]; then
+            if [[ "$had_existing" == true && ( -f "$f2b_backup" || -L "$f2b_backup" ) ]]; then
                 mv -f "$f2b_backup" "$FAIL2BAN_DROPIN"
             else
                 rm -f "$FAIL2BAN_DROPIN"
@@ -1022,7 +1057,7 @@ ${banaction_line}"
 
     if ! enable_and_restart_service fail2ban; then
         log_error "Failed to restart fail2ban; rolling back ${FAIL2BAN_DROPIN}."
-        if [[ "$had_existing" == true && -f "$f2b_backup" ]]; then
+        if [[ "$had_existing" == true && ( -f "$f2b_backup" || -L "$f2b_backup" ) ]]; then
             mv -f "$f2b_backup" "$FAIL2BAN_DROPIN"
         else
             rm -f "$FAIL2BAN_DROPIN"
@@ -1032,7 +1067,11 @@ ${banaction_line}"
         fi
         return 1
     fi
-    log_ok "Fail2ban configured and started (backend=${f2b_backend}, sshd port=${ssh_ports_csv})."
+    if [[ "$INIT_SYSTEM" == "unknown" ]]; then
+        log_ok "Fail2ban config written (backend=${f2b_backend}, sshd port=${ssh_ports_csv}); enable and start fail2ban manually."
+    else
+        log_ok "Fail2ban configured and started (backend=${f2b_backend}, sshd port=${ssh_ports_csv})."
+    fi
 }
 
 audit_listening_ports() {
